@@ -1,73 +1,101 @@
 #!/usr/bin/env python3
-"""Sync Goodreads shelves to reading/data.json.
+"""Update reading/data.json from a Goodreads library export.
 
-Fetches 'currently-reading' and 'favorites' RSS feeds and writes
-reading/data.json, which the Reading page loads client-side.
+Goodreads removed its public RSS feeds in October 2026, so this reads the CSV
+from My Books > Import and export > Export Library.
+
+Usage: py scripts/sync-goodreads.py [path/to/export.csv]
+Defaults to the newest goodreads_library_export*.csv in ~/Downloads.
+
+Books already in data.json keep their cover, link and description. New books
+get a Goodreads book link and an Open Library cover, looked up by ISBN.
 """
-import html
+import csv
 import json
-import os
 import re
 import sys
 import urllib.request
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from pathlib import Path
 
-GOODREADS_ID = "202221944"
-OUT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "reading", "data.json"))
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; goodreads-sync/1.0)"}
-
-
-def fetch_shelf(shelf):
-    url = f"https://www.goodreads.com/review/list_rss/{GOODREADS_ID}?shelf={shelf}&per_page=200"
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read()
+OUT = Path(__file__).resolve().parent.parent / "reading" / "data.json"
 
 
-def strip_html(text):
-    if not text:
-        return None
-    text = html.unescape(text)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text or None
+def clean(text):
+    return re.sub(r"\s+", " ", text or "").strip()
 
 
-def parse_shelf(xml_bytes):
-    root = ET.fromstring(xml_bytes)
-    books = []
-    for item in root.findall(".//item"):
-        def t(tag):
-            el = item.find(tag)
-            return el.text.strip() if el is not None and el.text else None
-
-        books.append({
-            "title": t("title"),
-            "author": t("author_name"),
-            "cover": t("book_large_image_url"),
-            "link": t("link"),
-            "description": strip_html(t("book_description")),
-        })
-    return books
+def find_export():
+    if len(sys.argv) > 1:
+        return Path(sys.argv[1])
+    exports = (Path.home() / "Downloads").glob("goodreads_library_export*.csv")
+    newest = max(exports, key=lambda p: p.stat().st_mtime, default=None)
+    if newest is None:
+        sys.exit("No goodreads_library_export*.csv found in Downloads.")
+    return newest
 
 
-if __name__ == "__main__":
-    try:
-        currently = parse_shelf(fetch_shelf("currently-reading"))
-        favorites = parse_shelf(fetch_shelf("favorites"))
-    except Exception as e:
-        print(f"Error fetching Goodreads data: {e}", file=sys.stderr)
-        sys.exit(1)
+def find_cover(row):
+    # The export writes ISBNs as ="9780063021426"
+    for field in ("ISBN13", "ISBN"):
+        isbn = re.sub(r"[^0-9X]", "", row[field])
+        if not isbn:
+            continue
+        url = f"https://covers.openlibrary.org/b/isbn/{isbn}-L.jpg"
+        try:
+            with urllib.request.urlopen(url + "?default=false", timeout=30):
+                return url
+        except OSError:
+            continue
+    return None
+
+
+def make_book(row, existing):
+    title, author = clean(row["Title"]), clean(row["Author"])
+    if (title, author) in existing:
+        return existing[title, author]
+    cover = find_cover(row)
+    print(f"New book: {title} (cover: {cover or 'NOT FOUND, add by hand'})")
+    return {
+        "title": title,
+        "author": author,
+        "cover": cover,
+        "link": f"https://www.goodreads.com/book/show/{row['Book Id']}",
+        "description": None,
+    }
+
+
+def main():
+    export = find_export()
+    with open(export, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+
+    old = json.loads(OUT.read_text(encoding="utf-8"))
+    existing = {
+        (clean(b["title"]), clean(b["author"])): b
+        for b in old["currently_reading"] + old["favorites"]
+    }
+
+    def shelf(name):
+        return [
+            make_book(r, existing)
+            for r in rows
+            if name == r["Exclusive Shelf"]
+            or name in [s.strip() for s in r["Bookshelves"].split(",")]
+        ]
 
     data = {
         "updated": datetime.now(timezone.utc).isoformat(),
-        "currently_reading": currently,
-        "favorites": favorites,
+        "currently_reading": shelf("currently-reading"),
+        "favorites": shelf("favorites"),
     }
-
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8") as f:
+    with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+    print(
+        f"{export.name}: {len(data['currently_reading'])} currently reading, "
+        f"{len(data['favorites'])} favorites"
+    )
 
-    print(f"Synced: {len(currently)} currently reading, {len(favorites)} favorites → {OUT}")
+
+if __name__ == "__main__":
+    main()
